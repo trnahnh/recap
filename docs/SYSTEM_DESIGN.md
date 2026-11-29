@@ -75,8 +75,8 @@ migration, even though embeddings are out of scope for v1.
 **Saving a record**
 Developer finishes task → AI tool creates structured draft → Recap
 validates → secret filtering (regex + filename/path denylist) → files
-touched are Git-detected (`git diff`/`status` against the session-start
-commit, not self-reported by the AI tool) → developer approves/edits →
+touched are Git-detected (`git diff`/`status` against the save's base
+commit — see "Git context detection" — not self-reported by the AI tool) → developer approves/edits →
 stored in PostgreSQL.
 
 **Loading context**
@@ -110,3 +110,51 @@ or process-exit heuristic. This removes the need for a "session boundary"
 detection mechanism entirely: there is nothing to detect, only a command
 to call. Auto-detection is out of scope for v1 and would be a scope
 change requiring explicit sign-off (see CLAUDE.md).
+
+## Git context detection
+
+**Resolved (issue #15):** `internal/git` derives a save's branch, HEAD
+commit and changed files from Git itself. File paths are never taken from
+tool-supplied input.
+
+- **Base commit.** Starting where a session began would need stored
+  state, so instead `recap save --since <ref>` names the base explicitly.
+  The base is `merge-base(<ref>, HEAD)`, the same as `git diff <ref>...HEAD`, so
+  `--since main` on a branch that has drifted from main counts only this
+  branch's work. Without `--since` the base is HEAD, i.e. only uncommitted
+  work. A ref that doesn't resolve, starts with `-`, or shares no history
+  with HEAD is a hard error: the user typed it on purpose.
+- **Change set.** Files changed in `base..HEAD`, plus staged, unstaged and
+  untracked files. Files ignored by `.gitignore` are excluded. Deleted
+  files are kept; renames are recorded under the new path only. A wholly
+  untracked directory is recorded as one entry (`dist/`) rather than file
+  by file, so an un-ignored `node_modules` or build output can't flood a
+  record. The exception is a project root that is itself entirely
+  untracked (a brand-new package): its files are listed individually.
+- **Per-file commit.** A committed file carries the newest commit in
+  `base..HEAD` that touched it, falling back to HEAD when no non-merge
+  commit in the range did (e.g. a conflict resolved in a merge). A file
+  with working-tree changes carries no commit, even if it was also
+  committed in the range, because its current content isn't in any commit.
+- **Project scope.** Only files under the registered project root are kept,
+  stored relative to that root with forward slashes, so in a monorepo a
+  record never lists a sibling package's files. `diff` and `status` run
+  with the `.` pathspec from the project root, so Git itself restricts the
+  scan; the result is still filtered by the root as a second check.
+- **Detached HEAD.** The branch is empty and the HEAD commit is still
+  recorded.
+- **No Git context.** A directory that isn't a repository, a repository
+  with no commits, `git` missing from PATH, or Git not answering within
+  30 seconds all return one non-fatal signal (`ErrUnavailable` plus the
+  reason). The save proceeds with no files and a visible warning. A
+  user's Ctrl-C is a cancellation, not this signal.
+- **Hardening.** All `git` calls use `exec.Command` with separate
+  arguments, never a shell string, and a `--since` value is passed after
+  `--end-of-options`. Detection must not execute commands a repository's
+  own config names, because `recap save` will be triggered by AI tools,
+  not only typed by the user: every call passes `-c core.fsmonitor=false`,
+  and `diff` uses `--no-ext-diff`. Git's repo-local environment variables
+  (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the rest of
+  `git rev-parse --local-env-vars`) are stripped, so a save run from
+  inside a git hook still inspects the registered project rather than
+  whatever repository the hook's environment points at.
